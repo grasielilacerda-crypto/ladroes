@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Ladrões em Casa</title>
+<style>
+  body{margin:0;background:#111;color:#fff;font-family:system-ui,sans-serif;user-select:none}
+  #menu{padding:24px;max-width:460px;margin:auto}
+  button{font:600 17px system-ui;border:0;border-radius:14px;padding:14px 18px;background:#ffd23f;color:#111}
+  button:disabled{opacity:.4}
+  button.sec{background:#000a;color:#fff;border:1px solid #fff6}
+  #hud{position:fixed;inset:0;display:none;text-shadow:0 1px 3px #000}
+  #topo{position:absolute;top:36px;left:12px;right:12px;display:flex;justify-content:space-between;font-weight:700}
+  #msg{position:absolute;top:70px;left:16px;right:16px;text-align:center}
+  #mira{position:absolute;left:50%;top:50%;width:34px;height:34px;margin:-19px;border:2px solid #fff;border-radius:50%}
+  #mira::after{content:"";position:absolute;left:15px;top:15px;width:4px;height:4px;background:#f33}
+  #seta{position:absolute;top:58%;left:0;right:0;text-align:center;font-size:22px;font-weight:800;color:#ffd23f}
+  #botoes{position:absolute;bottom:28px;left:12px;right:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+  #atirar{width:130px;height:130px;border-radius:50%;background:#e5383b;color:#fff;font-size:22px}
+  #dano{position:absolute;inset:0;background:#f00;opacity:0;pointer-events:none;transition:opacity .3s}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="menu">
+  <h1>Ladrões em Casa</h1>
+  <p>1. Marque o chão.<br>2. Marque de 2 a 8 esconderijos (sofá, porta, mesa).<br>3. Atire nos ladrões antes que eles ataquem.</p>
+  <p>Libere o caminho e fique longe de escadas.</p>
+  <button id="entrar" disabled>Carregando...</button>
+  <p id="erro"></p>
+</div>
+
+<div id="hud">
+  <div id="dano"></div>
+  <div id="topo"><span id="vida"></span><span id="onda"></span><span id="pontos"></span></div>
+  <div id="msg"></div>
+  <div id="mira"></div>
+  <div id="seta"></div>
+  <div id="botoes">
+    <button id="marcar">Marcar chão</button>
+    <button id="comecar" hidden>Começar</button>
+    <button id="atirar" hidden>ATIRAR</button>
+    <button id="oclusao" class="sec" hidden>Móveis: sim</button>
+    <button id="sair" class="sec">Sair</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+const $ = id => document.getElementById(id);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(0.8);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555555, 2.5));
+
+// ---------- oclusão: esconde o que está atrás de móveis ----------
+const uni = {
+  uDepth: { value: null },
+  uUvMat: { value: new THREE.Matrix4() },
+  uViewport: { value: new THREE.Vector4(0, 0, 1, 1) },
+  uOcc: { value: 0 }
+};
+function material(cor) {
+  const m = new THREE.MeshLambertMaterial({ color: cor });
+  m.onBeforeCompile = s => {
+    Object.assign(s.uniforms, uni);
+    s.vertexShader = 'varying float vDist;\n' + s.vertexShader.replace(
+      '#include <project_vertex>', '#include <project_vertex>\n vDist = -mvPosition.z;');
+    s.fragmentShader =
+      'varying float vDist; uniform sampler2D uDepth; uniform mat4 uUvMat; uniform vec4 uViewport; uniform float uOcc;\n' +
+      s.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+        if (uOcc > 0.5) {
+          vec2 v = (gl_FragCoord.xy - uViewport.xy) / uViewport.zw;
+          vec2 uv = (uUvMat * vec4(v.x, 1.0 - v.y, 0.0, 1.0)).xy;
+          float real = texture2D(uDepth, uv).r;
+          if (real > 0.0 && real < vDist - 0.15) discard;
+        }`);
+  };
+  return m;
+}
+
+let ocluir = true, profundidade = null, info = null;
+function atualizarProfundidade(frame, refSpace) {
+  info = null;
+  if (!frame.getDepthInformation) return;
+  const pose = frame.getViewerPose(refSpace);
+  if (!pose) return;
+  try { info = frame.getDepthInformation(pose.views[0]); } catch { return; }
+  if (!info) return;
+  const total = info.width * info.height;
+  if (!profundidade || profundidade.length !== total) {
+    profundidade = new Float32Array(total);
+    uni.uDepth.value?.dispose();
+    uni.uDepth.value = new THREE.DataTexture(profundidade, info.width, info.height, THREE.RedFormat, THREE.FloatType);
+  }
+  const formato = renderer.xr.getSession().depthDataFormat;
+  const bruto = formato === 'float32' ? new Float32Array(info.data) : new Uint16Array(info.data);
+  for (let i = 0; i < total; i++) profundidade[i] = bruto[i] * info.rawValueToMeters;
+  uni.uDepth.value.needsUpdate = true;
+  uni.uUvMat.value.fromArray(info.normDepthBufferFromNormView.matrix);
+}
+
+// ---------- modelos ----------
+const caixa = new THREE.BoxGeometry(1, 1, 1);
+const bola = new THREE.SphereGeometry(1, 12, 10);
+const M = {
+  preto: material(0x1b1b1b), branco: material(0xeeeeee), pele: material(0xd9a074),
+  calca: material(0x2b3550), saco: material(0x9c7a3c), alerta: material(0xff2222),
+  marca: material(0xffd23f)
+};
+function peca(g, geo, mat, x, y, z, sx, sy, sz) {
+  const o = new THREE.Mesh(geo, mat);
+  o.position.set(x, y, z); o.scale.set(sx, sy, sz); g.add(o);
+  return o;
+}
+function criarLadrao() {
+  const g = new THREE.Group();
+  for (const x of [-.1, .1]) peca(g, caixa, M.calca, x, .35, 0, .14, .7, .16);
+  for (let i = 0; i < 6; i++) peca(g, caixa, i % 2 ? M.branco : M.preto, 0, .75 + i * .1, 0, .4, .1, .22);
+  for (const x of [-.26, .26]) peca(g, caixa, M.preto, x, 1.02, 0, .1, .52, .12);
+  peca(g, bola, M.pele, 0, 1.46, 0, .15, .16, .15);
+  peca(g, caixa, M.preto, 0, 1.49, .13, .28, .07, .05);
+  for (const x of [-.055, .055]) peca(g, bola, M.branco, x, 1.49, .16, .022, .022, .012);
+  peca(g, bola, M.preto, 0, 1.58, 0, .16, .1, .16);
+  peca(g, bola, M.saco, -.32, .75, -.08, .2, .24, .2);
+  const alerta = peca(g, bola, M.alerta, 0, 1.9, 0, .09, .09, .09);
+  alerta.visible = false;
+  g.userData.alerta = alerta;
+  return g;
+}
+
+const reticulo = new THREE.Mesh(
+  new THREE.RingGeometry(.07, .1, 24).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0x33ff88 }));
+reticulo.matrixAutoUpdate = false; reticulo.visible = false;
+scene.add(reticulo);
+
+// ---------- som ----------
+let audio;
+function som(freq, dur, tipo = 'square') {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = tipo; o.frequency.value = freq;
+  g.gain.setValueAtTime(.15, audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + dur);
+}
+
+// ---------- jogo ----------
+let fase = 'chao', chao = 0, esconderijos = [], marcas = [], ladroes = [];
+let vida, pontos, onda, faltam, proximo = 0, ultimoTiro = 0, hitSource = null, antes = 0;
+const msg = t => $('msg').textContent = t;
+const hud = () => {
+  $('vida').textContent = '❤️ ' + vida;
+  $('onda').textContent = 'Onda ' + onda;
+  $('pontos').textContent = pontos + ' pts';
+};
+
+$('marcar').onclick = () => {
+  if (!reticulo.visible) return msg('Ainda procurando. Mova o celular devagar.');
+  const p = new THREE.Vector3().setFromMatrixPosition(reticulo.matrix);
+  if (fase === 'chao') {
+    chao = p.y; fase = 'marcar';
+    $('marcar').textContent = 'Marcar esconderijo';
+    msg('Aponte para um móvel ou porta e marque (mínimo 2).');
+  } else if (esconderijos.length < 8) {
+    esconderijos.push(p);
+    const m = peca(scene, bola, M.marca, p.x, p.y, p.z, .05, .05, .05);
+    marcas.push(m);
+    $('comecar').hidden = esconderijos.length < 2;
+    msg(esconderijos.length + ' esconderijo(s) marcado(s).');
+  }
+  som(700, .1);
+};
+
+$('comecar').onclick = () => {
+  fase = 'jogo'; vida = 5; pontos = 0; onda = 0;
+  ladroes.forEach(l => scene.remove(l.g)); ladroes = [];
+  marcas.forEach(m => m.visible = false);
+  reticulo.visible = false;
+  $('marcar').hidden = $('comecar').hidden = true;
+  $('atirar').hidden = false;
+  novaOnda(); hud();
+};
+
+function novaOnda() {
+  onda++; faltam = 2 + onda * 2; proximo = performance.now() + 2500;
+  msg('Onda ' + onda + ': lá vêm eles!'); hud();
+}
+
+function nascer(agora) {
+  const livres = esconderijos.filter(e => !ladroes.some(l => l.casa === e));
+  if (!livres.length) return;
+  const casa = livres[Math.floor(Math.random() * livres.length)];
+  const g = criarLadrao();
+  const eu = camera.position;
+  const frente = new THREE.Vector3(eu.x - casa.x, 0, eu.z - casa.z).normalize();
+  const lado = new THREE.Vector3(-frente.z, 0, frente.x).multiplyScalar(Math.random() < .5 ? -.7 : .7);
+  const origem = new THREE.Vector3(casa.x, chao, casa.z);
+  const destino = origem.clone().add(lado).addScaledVector(frente, .4);
+  g.position.copy(origem);
+  scene.add(g);
+  ladroes.push({ g, casa, origem, destino, nasceu: agora, mirando: 0 });
+  faltam--;
+}
+
+$('atirar').onclick = () => {
+  const agora = performance.now();
+  if (fase !== 'jogo' || agora - ultimoTiro < 350) return;
+  ultimoTiro = agora; som(180, .12, 'sawtooth');
+  const raio = new THREE.Raycaster();
+  raio.set(camera.getWorldPosition(new THREE.Vector3()), camera.getWorldDirection(new THREE.Vector3()));
+  for (const l of ladroes) l.g.updateMatrixWorld(true);
+  const acerto = raio.intersectObjects(ladroes.map(l => l.g), true)[0];
+  if (!acerto) return;
+  if (ocluir && info) {
+    const real = info.getDepthInMeters(.5, .5);
+    if (real > 0 && real < acerto.distance - .2) return msg('O tiro bateu num móvel!');
+  }
+  const i = ladroes.findIndex(l => l.g === acerto.object.parent);
+  scene.remove(ladroes[i].g); ladroes.splice(i, 1);
+  pontos += 100; som(900, .15); msg(''); hud();
+  if (!faltam && !ladroes.length) novaOnda();
+};
+
+function perder(l) {
+  vida--; l.mirando = 0; l.nasceu = performance.now();
+  l.g.userData.alerta.visible = false;
+  som(90, .4); navigator.vibrate?.(200);
+  $('dano').style.opacity = .5; setTimeout(() => $('dano').style.opacity = 0, 250);
+  hud();
+  if (vida <= 0) {
+    fase = 'fim';
+    $('atirar').hidden = true; $('comecar').hidden = false;
+    $('comecar').textContent = 'Jogar de novo';
+    $('seta').textContent = '';
+    msg('Fim de jogo! Você fez ' + pontos + ' pontos.');
+  }
+}
+
+function atualizarJogo(agora, dt) {
+  const maximo = Math.min(1 + onda, 5);
+  if (faltam && agora > proximo && ladroes.length < maximo) {
+    nascer(agora); proximo = agora + Math.max(900, 2500 - onda * 200);
+  }
+  let seta = '', visivel = false;
+  for (const l of ladroes) {
+    const p = l.g.position;
+    const resta = p.distanceTo(l.destino);
+    if (resta > .02) p.lerp(l.destino, Math.min(1, dt * (.5 + onda * .08) / resta));
+    l.g.rotation.y = Math.atan2(camera.position.x - p.x, camera.position.z - p.z);
+    const espera = Math.max(2500, 5000 - onda * 300);
+    if (!l.mirando && agora - l.nasceu > espera) { l.mirando = agora; som(440, .2); }
+    if (l.mirando) {
+      l.g.userData.alerta.visible = Math.floor(agora / 150) % 2 === 0;
+      if (agora - l.mirando > 1800) { perder(l); if (fase !== 'jogo') return; }
+    }
+    const local = camera.worldToLocal(p.clone().setY(p.y + 1.1));
+    if (local.z < 0 && Math.abs(local.x / local.z) < .3) visivel = true;
+    else if (!seta || l.mirando) seta = local.x < 0 ? '◀ ladrão' : 'ladrão ▶';
+  }
+  $('seta').textContent = visivel ? '' : seta;
+}
+
+function quadro(t, frame) {
+  const dt = Math.min((t - antes) / 1000, .05); antes = t;
+  if (frame) {
+    const ref = renderer.xr.getReferenceSpace();
+    renderer.xr.updateCamera(camera);
+    atualizarProfundidade(frame, ref);
+    const vp = renderer.xr.getCamera().cameras[0]?.viewport;
+    if (vp) uni.uViewport.value.copy(vp);
+    uni.uOcc.value = ocluir && info && fase === 'jogo' ? 1 : 0;
+
+    if (hitSource && (fase === 'chao' || fase === 'marcar')) {
+      const hit = frame.getHitTestResults(hitSource)[0];
+      const pose = hit?.getPose(ref);
+      reticulo.visible = !!pose;
+      if (pose) reticulo.matrix.fromArray(pose.transform.matrix);
+    }
+    if (fase === 'jogo') atualizarJogo(performance.now(), dt);
+  }
+  renderer.render(scene, camera);
+}
+
+$('oclusao').onclick = () => {
+  ocluir = !ocluir;
+  $('oclusao').textContent = 'Móveis: ' + (ocluir ? 'sim' : 'não');
+};
+$('sair').onclick = () => renderer.xr.getSession()?.end();
+
+$('entrar').onclick = async () => {
+  try {
+    audio = new AudioContext();
+    const sessao = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test', 'dom-overlay', 'local-floor'],
+      optionalFeatures: ['depth-sensing'],
+      domOverlay: { root: $('hud') },
+      depthSensing: {
+        usagePreference: ['cpu-optimized'],
+        dataFormatPreference: ['luminance-alpha', 'float32']
+      }
+    });
+    sessao.addEventListener('end', () => location.reload());
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(sessao);
+    $('menu').style.display = 'none';
+    $('hud').style.display = 'block';
+    $('oclusao').hidden = !sessao.enabledFeatures?.includes('depth-sensing');
+    const viewer = await sessao.requestReferenceSpace('viewer');
+    hitSource = await sessao.requestHitTestSource({ space: viewer, entityTypes: ['plane', 'point'] });
+    msg('Aponte para o chão e toque em "Marcar chão".');
+  } catch (e) {
+    $('erro').textContent = 'Não deu para abrir a câmera: ' + e.message;
+  }
+};
+
+renderer.setAnimationLoop(quadro);
+
+const ok = await navigator.xr?.isSessionSupported('immersive-ar').catch(() => false);
+$('entrar').disabled = !ok;
+$('entrar').textContent = ok ? 'Jogar' : 'RA indisponível';
+if (!ok) $('erro').textContent = 'Abra no Chrome, por um link HTTPS, com o Google Play Services para RA atualizado.';
+</script>
+</body>
+</html>
